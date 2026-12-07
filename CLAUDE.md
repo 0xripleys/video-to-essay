@@ -35,7 +35,7 @@ cd web && npm install && npm run dev       # Dev server on :3000
 
 Workers are started by importing `start_worker_threads()` from `video_to_essay.worker`. They require `DATABASE_URL`, `OPENROUTER_API_KEY`, `DEEPGRAM_API_KEY`, `AGENTMAIL_API_KEY`, `AGENTMAIL_INBOX_ID`, `YOUTUBE_API_KEY` in `.env`.
 
-On macOS, each worker runs as a LaunchAgent (`~/Library/LaunchAgents/com.video-to-essay.*.plist`). To restart:
+On macOS, workers run as LaunchAgents (`~/Library/LaunchAgents/com.video-to-essay.*.plist`). In production only the **download** worker runs locally (discover/process/deliver run on Railway, auto-deployed from `main`); install it with `VIDEO_TO_ESSAY_WORKERS=download bash deploy/macos/setup.sh`. To restart:
 
 ```bash
 launchctl unload ~/Library/LaunchAgents/com.video-to-essay.*.plist
