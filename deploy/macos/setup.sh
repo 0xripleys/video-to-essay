@@ -7,13 +7,17 @@ set -euo pipefail
 INSTALL_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 SCRIPT_DIR="$INSTALL_DIR/deploy/macos"
 LAUNCH_DIR="$HOME/Library/LaunchAgents"
-WORKERS=(discover download process deliver)
+# Which workers to install. In production only download runs locally
+# (discover/process/deliver run on Railway):
+#   VIDEO_TO_ESSAY_WORKERS=download bash deploy/macos/setup.sh
+read -r -a WORKERS <<< "${VIDEO_TO_ESSAY_WORKERS:-discover download process deliver}"
 UV_PATH="$(which uv)"
 # PATH needed by download/process workers for ffmpeg, deno, etc.
 WORKER_PATH="$(dirname "$UV_PATH"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 echo "=== Video-to-Essay macOS Setup ==="
 echo "Install dir: $INSTALL_DIR"
+echo "Workers: ${WORKERS[*]}"
 echo "uv: $UV_PATH"
 
 # Check dependencies

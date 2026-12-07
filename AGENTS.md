@@ -121,7 +121,7 @@ Each step is idempotent and skips existing output unless `--force` is passed. Ea
 
 - Database: Supabase Postgres shared by the web app (`pg`) and workers (`psycopg`). Both sides maintain their own query functions.
 - Auth: WorkOS. If `WORKOS_API_KEY` is unset, dev mode auto-creates a `dev@localhost` user.
-- LLM calls: all routed through `src/video_to_essay/llm.py`, a thin LiteLLM wrapper. Persistent model defaults live in the `MODELS` dict at the top of that file. Current production defaults use DeepSeek V3.1 via OpenRouter for text tasks and image placement, Gemini Flash Lite via OpenRouter for frame classification, and Sonnet for explicit scoring/evaluation. For ad-hoc experiments, pass `--model <litellm-string>` to supported single-step CLI subcommands.
+- LLM calls: all routed through `src/video_to_essay/llm.py`, a thin LiteLLM wrapper. Persistent model defaults live in the `MODELS` dict at the top of that file. Current production defaults use DeepSeek V4.1 Flash (`deepseek-v4.1-flash-1017`) via OpenRouter for every pipeline task, including frame classification (it accepts images), with its reasoning disabled by default via `REASONING_OFF_MODELS` (set `LLM_REASONING_TASKS=essay_single,...` or `all` to re-enable per task). Scoring/evaluation uses DeepSeek V4 Pro (`deepseek-v4-pro-0813`) via OpenRouter with reasoning on. For ad-hoc experiments, pass `--model <litellm-string>` to supported single-step CLI subcommands.
 - LLM call logs: each call is persisted as JSON to `<step_dir>/llm_calls/`. Base64 image bytes are stripped to sha256 and size references to avoid duplicating frames already on S3.
 - Deepgram: `DEEPGRAM_API_KEY` is required for transcription. The project uses Nova-3 with diarization.
 - YouTube: `yt-dlp` uses `--remote-components ejs:github` for JS challenges. Cloud IPs need cookies; CLI commands take `--cookies`, and the download worker reads `YTDLP_COOKIES_FILE`. `ffmpeg` and `deno` must be on `PATH` for the download worker and local CLI runs; the cloud process worker consumes prepared audio and raw frames.
@@ -136,8 +136,8 @@ All are stored in `.env` at the project root.
 | Variable | Used by | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | Workers + Web | Supabase Postgres connection string |
-| `OPENROUTER_API_KEY` | Workers + CLI | OpenRouter API for default text and vision LLM tasks |
-| `ANTHROPIC_API_KEY` | CLI | Claude API for scorer/evaluation tasks |
+| `OPENROUTER_API_KEY` | Workers + CLI | OpenRouter API for all default LLM tasks, including scoring |
+| `ANTHROPIC_API_KEY` | CLI (optional) | Only needed when passing an `anthropic/...` model via `--model` |
 | `DEEPGRAM_API_KEY` | Workers | Deepgram Nova-3 transcription |
 | `AGENTMAIL_API_KEY` | Workers | Email sending |
 | `AGENTMAIL_INBOX_ID` | Workers | AgentMail sender inbox |

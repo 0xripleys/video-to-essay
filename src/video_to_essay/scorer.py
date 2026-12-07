@@ -197,20 +197,45 @@ def _score_one_dimension(
         return llm.complete(
             task="score",
             model=model,
-            max_tokens=4096,
+            max_tokens=16000,
             tools=[tool],
-            tool_choice={"type": "function", "function": {"name": "score_dimension"}},
-            messages=[{"role": "user", "content": prompt}],
+            # Newer Claude models reject forced tool_choice; with a single tool
+            # and an explicit instruction, "auto" reliably yields the call.
+            tool_choice="auto",
+            messages=[{
+                "role": "user",
+                "content": prompt + "\n\nRespond only by calling the score_dimension tool.",
+            }],
             num_retries=5,
         )
 
-    if step_dir is not None:
-        with llm.run_context(step_dir):
+    # Only the fields downstream code reads; the rest are judge scratch work.
+    required = ["score", "rationale"]
+    problem = ""
+    for _attempt in range(3):
+        if step_dir is not None:
+            with llm.run_context(step_dir):
+                response = _call()
+        else:
             response = _call()
-    else:
-        response = _call()
 
-    return json.loads(response.choices[0].message.tool_calls[0].function.arguments)
+        tool_calls = response.choices[0].message.tool_calls
+        if not tool_calls:
+            problem = f"no tool call (finish_reason={response.choices[0].finish_reason})"
+            continue
+        try:
+            result = json.loads(tool_calls[0].function.arguments)
+        except json.JSONDecodeError as exc:
+            problem = f"invalid JSON arguments: {exc}"
+            continue
+        missing = [k for k in required if k not in result]
+        if missing:
+            # Judges occasionally return a truncated call (e.g. only "reasoning").
+            problem = f"tool call missing {missing}"
+            continue
+        return result
+
+    raise RuntimeError(f"Judge model failed to score {dimension!r} after 3 attempts: {problem}")
 
 
 DIMENSION_NAMES = ["faithfulness", "proportionality", "embellishment", "hallucination", "tone"]
