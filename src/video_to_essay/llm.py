@@ -11,6 +11,7 @@ a run_context, persistence is a no-op (e.g., during tests).
 import contextvars
 import hashlib
 import json
+import os
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -22,16 +23,44 @@ from litellm import ModelResponse
 
 # Canonical model assignments. Edit here for permanent swaps.
 MODELS: dict[str, str] = {
-    "essay_single":   "openrouter/deepseek/deepseek-chat-v3.1",
-    "essay_multi":    "openrouter/deepseek/deepseek-chat-v3.1",
-    "style_profile":  "openrouter/deepseek/deepseek-chat-v3.1",
-    "sponsor_filter": "openrouter/deepseek/deepseek-chat-v3.1",
-    "frame_classify": "openrouter/google/gemini-2.5-flash-lite",
-    "diarize_helper": "openrouter/deepseek/deepseek-chat-v3.1",
-    "place_images":   "openrouter/deepseek/deepseek-chat-v3.1",
-    "score":          "anthropic/claude-sonnet-4-5-20250929",
-    "summarize":      "openrouter/deepseek/deepseek-chat-v3.1",
+    "essay_single":   "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    "essay_multi":    "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    "style_profile":  "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    "sponsor_filter": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    "frame_classify": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    "diarize_helper": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    "place_images":   "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    "score":          "openrouter/deepseek/deepseek-v4-pro-0813",
+    "summarize":      "openrouter/deepseek/deepseek-v4.1-flash-1017",
 }
+
+# Models that reason by default. Our prompts and max_tokens budgets were tuned
+# for non-reasoning models, so hidden reasoning can exhaust max_tokens and
+# return empty content. Disable it unless the caller passes its own setting.
+REASONING_OFF_MODELS: set[str] = {
+    "openrouter/deepseek/deepseek-v4.1-flash-1017",
+}
+
+
+def _reasoning_on_tasks() -> set[str]:
+    """Tasks that keep reasoning on, from LLM_REASONING_TASKS (comma-separated, or "all")."""
+    raw = os.environ.get("LLM_REASONING_TASKS", "")
+    return {t.strip() for t in raw.split(",") if t.strip()}
+
+
+def _apply_model_defaults(task: str, model: str, kwargs: dict[str, Any]) -> None:
+    kwargs.setdefault("timeout", 120)
+    on_tasks = _reasoning_on_tasks()
+    if (
+        model in REASONING_OFF_MODELS
+        and task not in on_tasks
+        and "all" not in on_tasks
+        and "reasoning_effort" not in kwargs
+    ):
+        extra_body = dict(kwargs.get("extra_body") or {})
+        extra_body.setdefault("reasoning", {"enabled": False})
+        kwargs["extra_body"] = extra_body
+
 
 _step_dir: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
     "step_dir", default=None
@@ -67,7 +96,7 @@ def complete(
 ) -> ModelResponse:
     """Non-streaming LLM call. Returns the full litellm ModelResponse."""
     resolved = model or MODELS[task]
-    kwargs.setdefault("timeout", 120)
+    _apply_model_defaults(task, resolved, kwargs)
     t0 = time.monotonic()
     response = litellm.completion(model=resolved, messages=messages, **kwargs)
     wall_ms = int((time.monotonic() - t0) * 1000)
@@ -89,7 +118,7 @@ def stream(
     after the stream drains.
     """
     resolved = model or MODELS[task]
-    kwargs.setdefault("timeout", 120)
+    _apply_model_defaults(task, resolved, kwargs)
     t0 = time.monotonic()
     response = litellm.completion(
         model=resolved, messages=messages, stream=True, **kwargs

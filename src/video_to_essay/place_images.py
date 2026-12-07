@@ -135,9 +135,16 @@ def place_images_in_essay(
     # Group placements by paragraph index
     insert_after: dict[int, list[str]] = {}
     for p in placements:
-        idx = int(p["after"])
+        img = p.get("image")
+        try:
+            idx = int(p["after"])
+        except (KeyError, TypeError, ValueError):
+            idx = None
+        if not img or idx is None:
+            # The model occasionally emits a malformed placement; drop it rather
+            # than failing the whole video.
+            continue
         alt = p.get("alt", "")
-        img = p["image"]
         insert_after.setdefault(idx, []).append(f"![{alt}]({img})")
 
     # Build result by inserting image lines after designated paragraphs

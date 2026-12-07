@@ -620,7 +620,7 @@ def score(
     video_id: str = typer.Argument(..., help="YouTube video ID (run dir must exist)"),
     model: str | None = typer.Option(
         None, "--model", "-m",
-        help="LiteLLM model string for judging (e.g. anthropic/claude-sonnet-4-5-20250929, openai/gpt-5)",
+        help="LiteLLM model string for judging (e.g. openrouter/deepseek/deepseek-v4-pro-0813)",
     ),
     output_dir: Path | None = typer.Option(None, "--output-dir", "-o", help="Base output directory (default: runs/)"),
     score_dir: Path | None = typer.Option(None, "--score-dir", "-s", help="Directory to write per-dimension JSON results"),
@@ -637,7 +637,7 @@ def score_dimension_cmd(
     dimension: str = typer.Argument(..., help="Dimension to score (faithfulness, proportionality, embellishment, hallucination, tone)"),
     model: str | None = typer.Option(
         None, "--model", "-m",
-        help="LiteLLM model string for judging (e.g. anthropic/claude-sonnet-4-5-20250929, openai/gpt-5)",
+        help="LiteLLM model string for judging (e.g. openrouter/deepseek/deepseek-v4-pro-0813)",
     ),
     output_dir: Path | None = typer.Option(None, "--output-dir", "-o", help="Base output directory (default: runs/)"),
     score_dir: Path | None = typer.Option(None, "--score-dir", "-s", help="Directory to write dimension JSON result"),
