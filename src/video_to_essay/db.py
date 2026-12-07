@@ -1,12 +1,27 @@
 """Postgres database for video-to-essay."""
 
+import atexit
 import os
+import threading
 import uuid
+from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+
+# A video whose processing claim is older than this is assumed abandoned
+# (worker crashed / container redeployed mid-run) and can be claimed again.
+STALE_CLAIM_SECONDS = int(os.environ.get("PROCESS_STALE_CLAIM_SECONDS", "7200"))
+# After this many claims without finishing, stop retrying and mark the video failed.
+MAX_PROCESSING_ATTEMPTS = 3
+# Download attempts before a video is marked failed.
+MAX_DOWNLOAD_ATTEMPTS = 3
+# Delivery attempts before a delivery is marked failed; retries back off
+# exponentially (1, 2, 4, 8 ... minutes) via last_attempt_at.
+MAX_DELIVERY_ATTEMPTS = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -81,9 +96,50 @@ def _dsn() -> str:
     return dsn
 
 
-def _connect() -> psycopg.Connection:
-    conn = psycopg.connect(_dsn(), row_factory=dict_row)
-    return conn
+_pools: dict[str, ConnectionPool] = {}
+_pools_lock = threading.Lock()
+
+
+def _get_pool(dsn: str) -> ConnectionPool:
+    """One small connection pool per DSN (tests swap DATABASE_URL per session)."""
+    pool = _pools.get(dsn)
+    if pool is None:
+        with _pools_lock:
+            pool = _pools.get(dsn)
+            if pool is None:
+                pool = ConnectionPool(
+                    dsn,
+                    min_size=0,
+                    max_size=int(os.environ.get("DB_POOL_MAX_SIZE", "4")),
+                    max_idle=300,
+                    # Supabase's transaction pooler (port 6543) can't hold
+                    # server-side prepared statements across transactions.
+                    kwargs={"row_factory": dict_row, "prepare_threshold": None},
+                    # Pooled connections can be dropped by the server while idle.
+                    check=ConnectionPool.check_connection,
+                    open=True,
+                    name="video-to-essay",
+                )
+                if not _pools:
+                    atexit.register(close_pools)
+                _pools[dsn] = pool
+    return pool
+
+
+def _connect() -> AbstractContextManager[psycopg.Connection[Any]]:
+    """Borrow a pooled connection: `with _connect() as conn:`.
+
+    On exit the transaction is committed (or rolled back on error) and the
+    connection goes back to the pool instead of being closed.
+    """
+    return _get_pool(_dsn()).connection()
+
+
+def close_pools() -> None:
+    with _pools_lock:
+        for pool in _pools.values():
+            pool.close()
+        _pools.clear()
 
 
 MIGRATIONS = [
@@ -96,6 +152,10 @@ MIGRATIONS = [
     "ALTER TABLE videos ADD COLUMN IF NOT EXISTS processing_started_at TIMESTAMPTZ",
     "ALTER TABLE videos ADD COLUMN IF NOT EXISTS processing_worker_id TEXT",
     "ALTER TABLE videos ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ",
+    "ALTER TABLE videos ADD COLUMN IF NOT EXISTS processing_attempts INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE videos ADD COLUMN IF NOT EXISTS download_attempts INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ",
 ]
 
 
@@ -371,6 +431,30 @@ def get_videos_pending_download() -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def record_download_failure(video_id: str, error: str, *, permanent: bool = False) -> bool:
+    """Count a failed download attempt. Returns True if the video is now marked failed.
+
+    Transient failures leave the video pending so the next poll retries it,
+    until MAX_DOWNLOAD_ATTEMPTS is reached.
+    """
+    with _connect() as conn:
+        row = conn.execute(
+            """
+            UPDATE videos
+            SET download_attempts = download_attempts + 1,
+                error = CASE
+                    WHEN %s OR download_attempts + 1 >= %s THEN %s
+                    ELSE NULL
+                END
+            WHERE id = %s
+            RETURNING error
+            """,
+            (permanent, MAX_DOWNLOAD_ATTEMPTS, error, video_id),
+        ).fetchone()
+        conn.commit()
+    return bool(row and row["error"])
+
+
 def get_videos_pending_processing() -> list[dict[str, Any]]:
     with _connect() as conn:
         rows = conn.execute(
@@ -378,42 +462,91 @@ def get_videos_pending_processing() -> list[dict[str, Any]]:
             SELECT *
             FROM videos
             WHERE downloaded_at IS NOT NULL
-              AND processing_started_at IS NULL
               AND processed_at IS NULL
               AND error IS NULL
+              AND (
+                processing_started_at IS NULL
+                OR processing_started_at < NOW() - make_interval(secs => %s)
+              )
             ORDER BY created_at ASC
-            """
+            """,
+            (STALE_CLAIM_SECONDS,),
         ).fetchall()
     return [dict(r) for r in rows]
 
 
 def claim_next_video_for_processing(worker_id: str) -> dict[str, Any] | None:
-    """Atomically claim the oldest downloaded video that still needs processing."""
+    """Atomically claim the oldest downloaded video that still needs processing.
+
+    Claims older than STALE_CLAIM_SECONDS are treated as abandoned (the worker
+    died mid-run) and can be claimed again. A video that has been claimed
+    MAX_PROCESSING_ATTEMPTS times without finishing is marked failed instead of
+    being retried forever (e.g. one that crashes the worker every time).
+    """
     with _connect() as conn:
+        conn.execute(
+            """
+            UPDATE videos
+            SET error = 'Processing abandoned: claimed ' || processing_attempts
+                        || ' times without finishing (worker crashed or timed out)',
+                processing_started_at = NULL,
+                processing_worker_id = NULL
+            WHERE downloaded_at IS NOT NULL
+              AND processed_at IS NULL
+              AND error IS NULL
+              AND processing_started_at < NOW() - make_interval(secs => %s)
+              AND processing_attempts >= %s
+            """,
+            (STALE_CLAIM_SECONDS, MAX_PROCESSING_ATTEMPTS),
+        )
         row = conn.execute(
             """
             WITH candidate AS (
                 SELECT id
                 FROM videos
                 WHERE downloaded_at IS NOT NULL
-                  AND processing_started_at IS NULL
                   AND processed_at IS NULL
                   AND error IS NULL
+                  AND (
+                    processing_started_at IS NULL
+                    OR processing_started_at < NOW() - make_interval(secs => %s)
+                  )
                 ORDER BY created_at ASC
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
             )
             UPDATE videos v
             SET processing_started_at = NOW(),
-                processing_worker_id = %s
+                processing_worker_id = %s,
+                processing_attempts = v.processing_attempts + 1
             FROM candidate
             WHERE v.id = candidate.id
             RETURNING v.*
             """,
-            (worker_id,),
+            (STALE_CLAIM_SECONDS, worker_id),
         ).fetchone()
         conn.commit()
     return dict(row) if row else None
+
+
+def release_video_claim(video_id: str) -> None:
+    """Hand a claimed video back to the queue without using up an attempt.
+
+    Used when processing stops for reasons that aren't the video's fault
+    (out of API credits, bad key, rate limited).
+    """
+    with _connect() as conn:
+        conn.execute(
+            """
+            UPDATE videos
+            SET processing_started_at = NULL,
+                processing_worker_id = NULL,
+                processing_attempts = GREATEST(processing_attempts - 1, 0)
+            WHERE id = %s AND processed_at IS NULL
+            """,
+            (video_id,),
+        )
+        conn.commit()
 
 
 def mark_video_downloaded(video_id: str, video_title: str | None = None) -> None:
@@ -520,9 +653,38 @@ def get_pending_deliveries() -> list[dict[str, Any]]:
             WHERE d.sent_at IS NULL
               AND d.error IS NULL
               AND v.processed_at IS NOT NULL
+              AND (
+                d.last_attempt_at IS NULL
+                OR d.last_attempt_at < NOW() - make_interval(mins => power(2, d.attempts - 1)::int)
+              )
             """
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def record_delivery_failure(delivery_id: str, error: str, *, permanent: bool = False) -> bool:
+    """Count a failed send. Returns True if the delivery is now marked failed.
+
+    Otherwise it stays pending and is retried with exponential backoff
+    (1, 2, 4, 8 minutes) until MAX_DELIVERY_ATTEMPTS.
+    """
+    with _connect() as conn:
+        row = conn.execute(
+            """
+            UPDATE deliveries
+            SET attempts = attempts + 1,
+                last_attempt_at = NOW(),
+                error = CASE
+                    WHEN %s OR attempts + 1 >= %s THEN %s
+                    ELSE NULL
+                END
+            WHERE id = %s
+            RETURNING error
+            """,
+            (permanent, MAX_DELIVERY_ATTEMPTS, error, delivery_id),
+        ).fetchone()
+        conn.commit()
+    return bool(row and row["error"])
 
 
 

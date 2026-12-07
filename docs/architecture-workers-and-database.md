@@ -62,7 +62,7 @@ created (downloaded_at=NULL, processed_at=NULL, error=NULL)
   → downloaded (downloaded_at set)
   → processing (processing_started_at set by an atomic worker claim)
   → processed (processed_at set)
-  → failed (error set) — terminal, no retries
+  → failed (error set) — terminal, set only after retries are exhausted (see CLAUDE.md "Failures and retries")
 ```
 
 ### `subscriptions`
@@ -101,7 +101,7 @@ Created/deactivated by the web app.
 ```
 pending (sent_at=NULL, error=NULL)
   → sent (sent_at set)
-  → failed (error set) — terminal, no retries
+  → failed (error set) — terminal, set only after retries are exhausted (see CLAUDE.md "Failures and retries")
 ```
 
 ## Entity Relationships
@@ -149,7 +149,7 @@ All four workers run as daemon threads in a single Python process, started by `w
 5. Use ffmpeg to sample raw frames into `00_download/raw_frames/`.
 6. Upload the prepared `00_download/` handoff to S3, excluding source `video.*` files for new runs.
 7. Set `downloaded_at` and `video_title` on the video row.
-8. On failure, set `error` — no retries.
+8. On failure, retry/back off per CLAUDE.md "Failures and retries"; set `error` only when retries are exhausted.
 
 **Writes:** `videos` (UPDATE `downloaded_at`, `video_title`, or `error`). Files to disk.
 
@@ -169,7 +169,7 @@ All four workers run as daemon threads in a single Python process, started by `w
    - **Extract frames:** Read prepared `00_download/raw_frames/` → dedup → classify with Haiku → filter.
    - **Place images:** Sonnet places frames into essay → annotate figures → embed base64.
 4. Set `processed_at` on the video row.
-5. On failure, set `error` — no retries.
+5. On failure, retry/back off per CLAUDE.md "Failures and retries"; set `error` only when retries are exhausted.
 6. If a process dies after claiming but before success/failure, manual intervention is required to clear `processing_started_at`.
 
 **Writes:** `videos` (UPDATE `processing_started_at`, `processing_worker_id`, `processed_at`, or `error`). Files to disk under `runs/<youtube_video_id>/01_transcript/` through `05_place_images/`.
@@ -192,7 +192,7 @@ All four workers run as daemon threads in a single Python process, started by `w
 2. For each delivery, read the essay from disk (prefer `essay_final.md`, fall back to `essay.md`).
 3. Send email via `send_essay()` (AgentMail API).
 4. On success, set `sent_at`.
-5. On failure (essay not found or send error), set `error` — no retries.
+5. Essay not found → `error` immediately; send/S3 errors retry with 1/2/4/8-min backoff, `error` after 5 attempts.
 
 **Writes:** `deliveries` (INSERT for subscriptions, UPDATE `sent_at` or `error`).
 

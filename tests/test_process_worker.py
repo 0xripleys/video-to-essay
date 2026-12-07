@@ -557,3 +557,60 @@ def test_process_one_fully_idempotent_when_all_outputs_exist(
     mock_annotate.assert_not_called()
     mock_load_kept.assert_not_called()
     mock_db.mark_video_processed.assert_called_once_with("row-done")
+
+
+@patch("video_to_essay.process_worker.time.sleep")
+@patch("video_to_essay.process_worker.sentry_sdk.capture_exception")
+@patch("video_to_essay.process_worker._process_one")
+@patch("video_to_essay.process_worker.db")
+def test_process_pending_once_releases_video_on_billing_error(
+    mock_db: MagicMock,
+    mock_process_one: MagicMock,
+    mock_capture: MagicMock,
+    mock_sleep: MagicMock,
+) -> None:
+    """Out of credits must pause the worker, not fail the video."""
+    import litellm
+
+    from video_to_essay.process_worker import ACCOUNT_ERROR_BACKOFF_SECONDS, _process_pending_once
+
+    mock_db.claim_next_video_for_processing.return_value = {
+        "id": "row-1", "youtube_video_id": "video-1",
+    }
+    mock_process_one.side_effect = litellm.APIError(
+        status_code=402, message="Insufficient credits", llm_provider="openrouter", model="m",
+    )
+
+    assert _process_pending_once("worker-a") is True
+    mock_db.release_video_claim.assert_called_once_with("row-1")
+    mock_db.mark_video_failed.assert_not_called()
+    mock_sleep.assert_called_once_with(ACCOUNT_ERROR_BACKOFF_SECONDS)
+
+
+@patch("video_to_essay.process_worker._process_one")
+@patch("video_to_essay.process_worker.db")
+def test_process_pending_once_deletes_local_run_after_success(
+    mock_db: MagicMock, mock_process_one: MagicMock, tmp_path, monkeypatch,
+) -> None:
+    from video_to_essay import process_worker
+
+    monkeypatch.setattr(process_worker, "RUNS_DIR", tmp_path)
+    monkeypatch.delenv(process_worker.KEEP_LOCAL_RUNS_ENV, raising=False)
+    (tmp_path / "video-1" / "00_download").mkdir(parents=True)
+    mock_db.claim_next_video_for_processing.return_value = {
+        "id": "row-1", "youtube_video_id": "video-1",
+    }
+
+    process_worker._process_pending_once("worker-a")
+
+    assert not (tmp_path / "video-1").exists()
+
+
+def test_default_worker_id_is_unique_per_process(monkeypatch) -> None:
+    import os
+
+    from video_to_essay.process_worker import _default_worker_id
+
+    monkeypatch.setenv("PROCESS_WORKER_ID", "railway-process")
+    assert _default_worker_id().startswith("railway-process:")
+    assert _default_worker_id().endswith(f":{os.getpid()}")

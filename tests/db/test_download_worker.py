@@ -305,3 +305,15 @@ def test_download_one_skips_when_cached_with_audio(
     )
     updated = db.get_video(video["id"])
     assert updated["downloaded_at"] is not None
+
+
+# -- failure classification ----------------------------------------------------
+
+def test_classify_download_error():
+    from video_to_essay.download_worker import classify_download_error
+
+    assert classify_download_error("ERROR: [youtube] x: Private video. Sign in") == "permanent"
+    assert classify_download_error("ERROR: Video unavailable") == "permanent"
+    assert classify_download_error("Sign in to confirm you’re not a bot") == "blocked"
+    assert classify_download_error("HTTP Error 429: Too Many Requests") == "blocked"
+    assert classify_download_error("Got error: 2000 bytes read, 8458308 more expected") == "transient"

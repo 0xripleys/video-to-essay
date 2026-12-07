@@ -179,3 +179,48 @@ def test_serialize_kwargs_handles_non_serializable() -> None:
     out = llm._serialize_kwargs({"good": 1, "bad": NotSerializable()})
     assert out["good"] == 1
     assert out["bad"] == "<NotSerializable>"
+
+
+# -- account / billing error detection -----------------------------------------
+
+def test_is_account_error_by_status_code():
+    import litellm
+
+    from video_to_essay.llm import is_account_error
+
+    for status in (401, 402, 429):
+        err = litellm.APIError(status_code=status, message="x", llm_provider="openrouter", model="m")
+        assert is_account_error(err), status
+    err = litellm.APIError(status_code=500, message="x", llm_provider="openrouter", model="m")
+    assert not is_account_error(err)
+
+
+def test_is_account_error_by_message_and_chain():
+    from video_to_essay.llm import is_account_error
+
+    try:
+        try:
+            raise RuntimeError('{"error":{"message":"User not found.","code":401}}')
+        except RuntimeError as inner:
+            raise ValueError("wrapper") from inner
+    except ValueError as outer:
+        assert is_account_error(outer)
+    assert not is_account_error(ValueError("bad JSON from model"))
+
+
+def test_deepgram_billing_error_is_account_error():
+    from video_to_essay.diarize import DeepgramAPIError
+    from video_to_essay.llm import is_account_error
+
+    assert is_account_error(DeepgramAPIError(402, "Insufficient funds"))
+    assert not is_account_error(DeepgramAPIError(400, "bad audio"))
+
+
+def test_custom_prices_registered_for_new_models():
+    import litellm
+
+    from video_to_essay.llm import CUSTOM_PRICES
+
+    for model, (input_cost, output_cost) in CUSTOM_PRICES.items():
+        cost = litellm.cost_per_token(model=model, prompt_tokens=1_000_000, completion_tokens=1_000_000)
+        assert abs(sum(cost) - (input_cost + output_cost) * 1_000_000) < 1e-9

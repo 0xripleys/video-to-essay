@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import shutil
 import subprocess
 import time
 import traceback
@@ -24,6 +25,47 @@ SOURCE_VIDEO_EXCLUDE_GLOBS = ["00_download/video.*"]
 YTDLP_COOKIES_FILE_ENV = "YTDLP_COOKIES_FILE"
 DOWNLOAD_WORKER_MIN_INTERVAL_SECONDS_ENV = "DOWNLOAD_WORKER_MIN_INTERVAL_SECONDS"
 DEFAULT_DOWNLOAD_WORKER_MIN_INTERVAL_SECONDS = 30.0
+# Delete runs/<id>/ once its artifacts are on S3 (the process worker reads S3).
+KEEP_LOCAL_RUNS_ENV = "DOWNLOAD_WORKER_KEEP_LOCAL_RUNS"
+# YouTube is refusing this IP/account: stop hammering it for a while.
+BLOCKED_BACKOFF_SECONDS = 900.0
+
+# yt-dlp failures that will never succeed on retry.
+PERMANENT_DOWNLOAD_MARKERS = (
+    "private video",
+    "video unavailable",
+    "this video has been removed",
+    "this video is no longer available",
+    "members-only",
+    "join this channel to get access",
+    "account associated with this video has been terminated",
+    "copyright claim",
+    "sign in to confirm your age",
+    "not made this video available in your country",
+)
+# YouTube is blocking us (bot check / rate limit); not the video's fault.
+BLOCKED_DOWNLOAD_MARKERS = (
+    "confirm you're not a bot",
+    "confirm you\u2019re not a bot",
+    "http error 429",
+    "too many requests",
+)
+
+
+def classify_download_error(text: str) -> str:
+    """Return "blocked", "permanent", or "transient" for a download failure."""
+    lowered = text.lower()
+    if any(m in lowered for m in BLOCKED_DOWNLOAD_MARKERS):
+        return "blocked"
+    if any(m in lowered for m in PERMANENT_DOWNLOAD_MARKERS):
+        return "permanent"
+    return "transient"
+
+
+def _cleanup_local_run(video_id: str) -> None:
+    if os.environ.get(KEEP_LOCAL_RUNS_ENV):
+        return
+    shutil.rmtree(RUNS_DIR / video_id, ignore_errors=True)
 
 
 def _cookies_file_from_env() -> str | None:
@@ -161,6 +203,7 @@ def download_loop(poll_interval: float = 10.0) -> None:
     from .worker import init_logging, init_sentry
     init_sentry()
     init_logging()
+    db.init_db()
     logger.info("Download worker started (polling every %ss)", poll_interval)
     min_interval_seconds = _min_interval_from_env()
     logger.info("Download worker minimum interval: %.1fs", min_interval_seconds)
@@ -189,10 +232,27 @@ def download_loop(poll_interval: float = 10.0) -> None:
                         min_interval_seconds,
                     )
                     _download_one(video)
+                    _cleanup_local_run(vid)
                 except Exception:
-                    sentry_sdk.capture_exception()
-                    logger.exception("[%s] Download failed", vid)
-                    db.mark_video_failed(video["id"], f"Download failed: {traceback.format_exc()}")
+                    tb = traceback.format_exc()
+                    kind = classify_download_error(tb)
+                    if kind == "blocked":
+                        sentry_sdk.capture_exception()
+                        logger.error(
+                            "[%s] YouTube is blocking downloads (bot check / rate limit); "
+                            "pausing %.0fs. Refresh cookies or change IP if this persists.",
+                            vid, BLOCKED_BACKOFF_SECONDS,
+                        )
+                        time.sleep(BLOCKED_BACKOFF_SECONDS)
+                        break  # re-poll after the pause instead of hammering the rest
+                    failed = db.record_download_failure(
+                        video["id"], f"Download failed: {tb}", permanent=kind == "permanent",
+                    )
+                    if failed:
+                        sentry_sdk.capture_exception()
+                        logger.exception("[%s] Download failed (%s), giving up", vid, kind)
+                    else:
+                        logger.warning("[%s] Download failed (transient), will retry", vid, exc_info=True)
         except Exception:
             sentry_sdk.capture_exception()
             logger.exception("Download worker: error in poll loop")

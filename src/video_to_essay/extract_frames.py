@@ -6,7 +6,8 @@ Used as a library by main.py. Not intended to be run directly.
 Pipeline:
   1. Sample 1 frame every N seconds using ffmpeg
   2. Perceptual hash dedup (pHash) to collapse near-identical frames
-  3. Send unique frames to Claude Haiku for classification and relevance scoring
+  3. Send unique frames (batched, several per call) to a vision model for
+     classification and relevance scoring
   4. Keep only frames rated as useful
 """
 
@@ -183,11 +184,21 @@ def frame_timestamp(frame_path: Path, interval_seconds: int) -> str:
 
 
 FRAME_CLASSIFY_WORKERS = 8
+# Frames per vision call in the pipeline. Batching cuts ~150 calls per hour of
+# video to ~25 with the same per-frame output; 1 = one call per frame.
+FRAME_CLASSIFY_BATCH_SIZE = 6
+
+CATEGORY_SPEC = (
+    '"category": one of "slide", "chart", "code", "diagram", "key_moment", '
+    '"talking_head", "transition", "advertisement", "other"'
+)
+VALUE_SPEC = '"value": 1-5 (5 = essential visual information for an essay about this video)'
 
 
 def _classify_one_call(
     messages: list[dict[str, Any]],
     model: str | None,
+    max_tokens: int = 256,
 ) -> Any | None:
     """One frame_classify call, retried on transient provider errors.
 
@@ -201,12 +212,18 @@ def _classify_one_call(
             return llm.complete(
                 task="frame_classify",
                 model=model,
-                max_tokens=256,
+                max_tokens=max_tokens,
                 messages=messages,
             )
         except _TRANSIENT_LLM_ERRORS as e:
             last_err = e
+            if llm.is_account_error(e) and getattr(e, "status_code", None) != 429:
+                # Bad key / out of credits: retrying won't help, and a
+                # placeholder would silently publish an essay with no images.
+                raise
             if attempt >= FRAME_CLASSIFY_MAX_ATTEMPTS:
+                if llm.is_account_error(e):
+                    raise  # still rate limited after retries: let the worker back off
                 break
             logger.warning(
                 "frame_classify transient error (attempt %d/%d): %s — retrying in %ds",
@@ -334,6 +351,127 @@ def classify_frames(
     return [by_path[fp] for fp in frames]
 
 
+def _parse_json_object(raw: str) -> dict[str, Any] | None:
+    raw = raw.strip()
+    if raw.startswith("```"):
+        raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def classify_frames_batched(
+    frames: list[Path],
+    interval_seconds: int,
+    transcript_entries: list[tuple[int, str]] | None = None,
+    model: str | None = None,
+    batch_size: int = FRAME_CLASSIFY_BATCH_SIZE,
+    max_workers: int = FRAME_CLASSIFY_WORKERS,
+) -> list[dict[str, str | int]]:
+    """Classify frames several per call; same output shape and order as classify_frames.
+
+    Any frame the model leaves out of (or garbles in) a batch response is
+    re-classified on its own, so a bad batch never drops frames.
+    """
+    if not frames:
+        return []
+    if batch_size <= 1:
+        return classify_frames(frames, interval_seconds, transcript_entries, model, max_workers)
+
+    captured_step_dir = llm.current_step_dir()
+    batches = [frames[i:i + batch_size] for i in range(0, len(frames), batch_size)]
+
+    def _batch_messages(batch: list[Path]) -> list[dict[str, Any]]:
+        content: list[dict[str, Any]] = [{
+            "type": "text",
+            "text": (
+                f"Classify each of the {len(batch)} video frames below. Each frame is "
+                "preceded by its number, timestamp, and what the speaker is saying then.\n\n"
+                "Respond with ONLY valid JSON, no other text:\n"
+                '{"frames": [{"frame": <frame number>, '
+                f"{CATEGORY_SPEC}, {VALUE_SPEC}, "
+                '"description": brief description of what the frame shows and how it '
+                "relates to what is being discussed}, ...]}\n"
+                "Include exactly one entry per frame, judging each frame on its own."
+            ),
+        }]
+        for n, frame_path in enumerate(batch, start=1):
+            timestamp = frame_timestamp(frame_path, interval_seconds)
+            context = ""
+            if transcript_entries:
+                context = get_transcript_context(
+                    frame_seconds(frame_path, interval_seconds), transcript_entries,
+                )
+            label = f"Frame {n} ({timestamp})"
+            if context:
+                label += f'. The speaker is saying around this timestamp: "{context}"'
+            content.append({"type": "text", "text": label})
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{encode_image_base64(frame_path)}"},
+            })
+        return [{"role": "user", "content": content}]
+
+    def _run_batch(batch: list[Path]) -> tuple[dict[Path, dict[str, str | int]], list[Path]]:
+        response = _classify_one_call(
+            _batch_messages(batch), model, max_tokens=200 * len(batch) + 200,
+        )
+        parsed = (
+            _parse_json_object(response.choices[0].message.content or "")
+            if response is not None else None
+        )
+        entries = parsed.get("frames") if parsed else None
+        results: dict[Path, dict[str, str | int]] = {}
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    idx = int(entry.get("frame")) - 1
+                except (TypeError, ValueError):
+                    continue
+                if not 0 <= idx < len(batch) or "category" not in entry or "value" not in entry:
+                    continue
+                frame_path = batch[idx]
+                result = {k: v for k, v in entry.items() if k != "frame"}
+                result["frame"] = frame_path.name
+                result["timestamp"] = frame_timestamp(frame_path, interval_seconds)
+                result["file"] = str(frame_path)
+                results[frame_path] = result
+        missing = [f for f in batch if f not in results]
+        return results, missing
+
+    def _run_batch_in_context(batch: list[Path]):
+        if captured_step_dir is not None:
+            with llm.run_context(captured_step_dir):
+                return _run_batch(batch)
+        return _run_batch(batch)
+
+    by_path: dict[Path, dict[str, str | int]] = {}
+    retry: list[Path] = []
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for results, missing in pool.map(_run_batch_in_context, batches):
+            by_path.update(results)
+            retry.extend(missing)
+
+    if retry:
+        logger.warning("frame_classify: %d frame(s) missing from batch responses; retrying singly", len(retry))
+        for frame_path, result in zip(
+            retry, classify_frames(retry, interval_seconds, transcript_entries, model, max_workers),
+        ):
+            by_path[frame_path] = result
+
+    for item in (by_path[f] for f in frames):
+        logger.info(
+            "[%s] %s: %s (value=%s) - %s",
+            item["timestamp"], item["frame"], item.get("category", "?"),
+            item.get("value", "?"), str(item.get("description", ""))[:80],
+        )
+    return [by_path[f] for f in frames]
+
+
 def _in_sponsor_range(
     seconds: int,
     sponsor_ranges: list[tuple[int, int]],
@@ -393,6 +531,7 @@ def classify_sampled_frames(
     skip_categories: set[str] | None = None,
     sponsor_ranges: list[tuple[int, int]] | None = None,
     model: str | None = None,
+    batch_size: int = FRAME_CLASSIFY_BATCH_SIZE,
 ) -> list[dict[str, str | int]]:
     """Classify and filter already-sampled raw frames.
 
@@ -433,8 +572,9 @@ def classify_sampled_frames(
     # Step 3: Classify with vision LLM
     logger.info("Step 3: Classifying %d frames with vision model...", len(unique_frames))
     with llm.run_context(output_dir):
-        classifications = classify_frames(
+        classifications = classify_frames_batched(
             unique_frames, interval, transcript_entries, model=model,
+            batch_size=batch_size,
         )
 
     # Step 4: Filter
