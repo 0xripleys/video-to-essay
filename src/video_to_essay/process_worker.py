@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import traceback
 import time
@@ -32,6 +33,10 @@ from .transcriber import transcript_to_essay
 
 RUNS_DIR = Path("runs")
 MAX_RETRIES = 3
+# Pause after a key/billing/rate-limit error before claiming more work.
+ACCOUNT_ERROR_BACKOFF_SECONDS = float(os.environ.get("ACCOUNT_ERROR_BACKOFF_SECONDS", "300"))
+# Delete runs/<id>/ after a video is processed and uploaded (everything is on S3).
+KEEP_LOCAL_RUNS_ENV = "PROCESS_WORKER_KEEP_LOCAL_RUNS"
 TRANSIENT_ERRORS = (
     httpx.RemoteProtocolError,
     httpx.ReadError,
@@ -134,7 +139,8 @@ def _process_one(video: dict) -> None:
     run_dir = RUNS_DIR / youtube_video_id
     dl_dir = run_dir / "00_download"
 
-    download_run(youtube_video_id, step_dirs=["00_download"])
+    # 01_transcript is included so a retry reuses an already-paid-for transcript.
+    download_run(youtube_video_id, step_dirs=["00_download", "01_transcript"])
 
     # Load metadata
     meta_path = dl_dir / "metadata.json"
@@ -147,8 +153,14 @@ def _process_one(video: dict) -> None:
     audio_path = dl_dir / "audio.mp3"
     if not audio_path.exists():
         raise PreparedDownloadMissing(f"Prepared audio file not found: {audio_path}")
+    transcript_path = transcript_dir / "transcript.txt"
+    already_transcribed = transcript_path.exists()
     transcribe_audio_with_deepgram(audio_path, transcript_dir, meta, force=False)
-    transcript_text = (transcript_dir / "transcript.txt").read_text()
+    if not already_transcribed:
+        # Transcription is the most expensive step; persist it immediately so a
+        # later failure + retry doesn't pay Deepgram again.
+        upload_run(youtube_video_id, step_dirs=["01_transcript"])
+    transcript_text = transcript_path.read_text()
 
     # Step 2: Filter sponsors — skip LLM call if outputs already exist on disk.
     # Retries used to re-run the full pipeline; this keeps each completed step sticky.
@@ -244,7 +256,16 @@ def _process_one(video: dict) -> None:
 
 
 def _default_worker_id() -> str:
-    return os.environ.get("PROCESS_WORKER_ID") or f"{socket.gethostname()}:{os.getpid()}"
+    """Unique per process, so several replicas can share one PROCESS_WORKER_ID prefix."""
+    instance = f"{socket.gethostname()}:{os.getpid()}"
+    prefix = os.environ.get("PROCESS_WORKER_ID")
+    return f"{prefix}:{instance}" if prefix else instance
+
+
+def _cleanup_local_run(youtube_video_id: str) -> None:
+    if os.environ.get(KEEP_LOCAL_RUNS_ENV):
+        return
+    shutil.rmtree(RUNS_DIR / youtube_video_id, ignore_errors=True)
 
 
 def _process_pending_once(worker_id: str) -> bool:
@@ -256,8 +277,22 @@ def _process_pending_once(worker_id: str) -> bool:
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             _process_one(video)
+            _cleanup_local_run(video["youtube_video_id"])
             break
         except Exception as exc:
+            if llm.is_account_error(exc):
+                # Out of credits / bad key / rate limited: not this video's
+                # fault. Put it back and pause instead of failing the queue.
+                sentry_sdk.capture_exception()
+                logger.error(
+                    "Process: API account error on %s; releasing it and pausing %.0fs: %s",
+                    video["youtube_video_id"],
+                    ACCOUNT_ERROR_BACKOFF_SECONDS,
+                    exc,
+                )
+                db.release_video_claim(video["id"])
+                time.sleep(ACCOUNT_ERROR_BACKOFF_SECONDS)
+                break
             if isinstance(exc, PreparedDownloadMissing):
                 logger.warning(
                     "Process: %s missing prepared media; requeueing for download",

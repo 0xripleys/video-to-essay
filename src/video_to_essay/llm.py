@@ -42,6 +42,73 @@ REASONING_OFF_MODELS: set[str] = {
 }
 
 
+# Per-token prices (USD) for models LiteLLM's price table doesn't know yet, so
+# persisted llm_calls carry cost_usd. Source: OpenRouter /api/v1/models.
+CUSTOM_PRICES: dict[str, tuple[float, float]] = {
+    "openrouter/deepseek/deepseek-v4.1-flash-1017": (0.02e-6, 0.20e-6),
+    "openrouter/deepseek/deepseek-v4-pro-0813": (0.30e-6, 4.40e-6),
+}
+
+
+def _register_custom_prices() -> None:
+    entries: dict[str, dict[str, Any]] = {}
+    for model, (input_cost, output_cost) in CUSTOM_PRICES.items():
+        info = {
+            "input_cost_per_token": input_cost,
+            "output_cost_per_token": output_cost,
+            "litellm_provider": "openrouter",
+            "mode": "chat",
+        }
+        entries[model] = info
+        # Responses report the model without the "openrouter/" prefix.
+        entries[model.removeprefix("openrouter/")] = info
+    litellm.register_model(entries)
+
+
+_register_custom_prices()
+
+
+# HTTP statuses that mean "our account can't make calls right now" rather than
+# "this video is bad": bad/revoked key, out of credits, rate limited.
+ACCOUNT_ERROR_STATUSES = {401, 402, 429}
+ACCOUNT_ERROR_MARKERS = (
+    "insufficient credits",
+    "exceed your available credits",
+    "in_flight_budget_exhausted",
+    "user not found",
+    "payment required",
+    "insufficient_quota",
+    "credit balance",
+)
+
+
+def _status_code(exc: BaseException) -> int | None:
+    for candidate in (exc, getattr(exc, "response", None)):
+        code = getattr(candidate, "status_code", None)
+        if isinstance(code, int):
+            return code
+    return None
+
+
+def is_account_error(exc: BaseException) -> bool:
+    """True if `exc` (or anything in its cause chain) is a key/billing/rate-limit error.
+
+    Work hitting these should be paused and retried later, never marked as a
+    permanent failure of the video being processed.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if _status_code(current) in ACCOUNT_ERROR_STATUSES:
+            return True
+        message = str(current).lower()
+        if any(marker in message for marker in ACCOUNT_ERROR_MARKERS):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _reasoning_on_tasks() -> set[str]:
     """Tasks that keep reasoning on, from LLM_REASONING_TASKS (comma-separated, or "all")."""
     raw = os.environ.get("LLM_REASONING_TASKS", "")

@@ -13,6 +13,7 @@ import pytest
 from PIL import Image
 
 from video_to_essay.extract_frames import (
+    classify_frames_batched,
     FRAME_CLASSIFY_MAX_ATTEMPTS,
     _in_sponsor_range,
     classify_sampled_frames,
@@ -300,7 +301,7 @@ def test_classify_sampled_frames_writes_kept_from_raw_dir(tmp_path, tiny_jpeg_by
     with (
         patch("video_to_essay.extract_frames.compute_hashes", return_value={}),
         patch("video_to_essay.extract_frames.dedup_frames", return_value=[frame_one, frame_two]),
-        patch("video_to_essay.extract_frames.classify_frames", return_value=classifications),
+        patch("video_to_essay.extract_frames.classify_frames_batched", return_value=classifications),
         patch("video_to_essay.extract_frames.sample_frames") as mock_sample,
     ):
         kept = classify_sampled_frames(raw_dir, out_dir)
@@ -400,3 +401,62 @@ def test_classify_frames_non_transient_error_propagates(tmp_path, tiny_jpeg_byte
          patch("video_to_essay.extract_frames.time.sleep"):
         with pytest.raises(ValueError, match="not a transient"):
             classify_frames(frames, interval_seconds=5, max_workers=1)
+
+
+# -- classify_frames_batched ---------------------------------------------------
+
+def test_classify_frames_batched_one_call_per_batch(tmp_path, tiny_jpeg_bytes):
+    frames = _seed_frames(tmp_path, 5, tiny_jpeg_bytes)
+    calls: list[int] = []
+
+    def mock_complete(*, task, messages, **_kwargs):
+        n_images = sum(1 for b in messages[0]["content"] if b["type"] == "image_url")
+        calls.append(n_images)
+        entries = [
+            {"frame": i, "category": "slide", "value": i, "description": f"f{i}"}
+            for i in range(1, n_images + 1)
+        ]
+        import json as _json
+        return _mock_response(_json.dumps({"frames": entries}))
+
+    with patch("video_to_essay.extract_frames.llm.complete", side_effect=mock_complete):
+        results = classify_frames_batched(frames, interval_seconds=5, batch_size=3, max_workers=1)
+
+    assert sorted(calls) == [2, 3]
+    assert [r["frame"] for r in results] == [f.name for f in frames]
+    assert [r["value"] for r in results] == [1, 2, 3, 1, 2]
+    assert results[1]["timestamp"] == "00:05"
+
+
+def test_classify_frames_batched_retries_missing_frames_singly(tmp_path, tiny_jpeg_bytes):
+    frames = _seed_frames(tmp_path, 3, tiny_jpeg_bytes)
+
+    def mock_complete(*, task, messages, **_kwargs):
+        n_images = sum(1 for b in messages[0]["content"] if b["type"] == "image_url")
+        if n_images > 1:
+            # Batch answer omits frame 2 and garbles frame 3.
+            return _mock_response(
+                '{"frames": [{"frame": 1, "category": "chart", "value": 5, "description": "a"},'
+                ' {"frame": 3, "description": "no category"}]}'
+            )
+        return _mock_response('{"category": "diagram", "value": 4, "description": "single"}')
+
+    with patch("video_to_essay.extract_frames.llm.complete", side_effect=mock_complete):
+        results = classify_frames_batched(frames, interval_seconds=5, batch_size=3, max_workers=1)
+
+    assert [r["category"] for r in results] == ["chart", "diagram", "diagram"]
+    assert all(r["frame"] == f.name for r, f in zip(results, frames))
+
+
+def test_classify_frames_raises_on_billing_error(tmp_path, tiny_jpeg_bytes):
+    """Out-of-credits must stop the run, not turn every frame into a placeholder."""
+    frames = _seed_frames(tmp_path, 2, tiny_jpeg_bytes)
+    err = litellm.APIError(
+        status_code=402, message="Insufficient credits", llm_provider="openrouter", model="m",
+    )
+    with (
+        patch("video_to_essay.extract_frames.llm.complete", side_effect=err),
+        patch("video_to_essay.extract_frames.time.sleep"),
+        pytest.raises(litellm.APIError),
+    ):
+        classify_frames(frames, interval_seconds=5, max_workers=1)

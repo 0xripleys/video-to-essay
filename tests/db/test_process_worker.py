@@ -245,8 +245,10 @@ def test_process_one_happy_path(
         # Assertions
         # ===================================================================
 
-        # -- 1. S3 download happened for 00_download --
-        mock_download_run.assert_called_once_with(yt_id, step_dirs=["00_download"])
+        # -- 1. S3 download fetched the prepared media and any cached transcript --
+        mock_download_run.assert_called_once_with(
+            yt_id, step_dirs=["00_download", "01_transcript"],
+        )
 
         # -- 2. transcript_to_essay got the CLEANED transcript --
         mock_essay.assert_called_once()
@@ -256,13 +258,12 @@ def test_process_one_happy_path(
         mock_place.assert_called_once()
         assert mock_place.call_args.args[0] == ESSAY_AFTER_SUMMARY
 
-        # -- 4. Frames uploaded BEFORE other steps --
+        # -- 4. Transcript uploaded as soon as it exists, then frames, then the rest --
         upload_calls = mock_upload_run.call_args_list
-        assert len(upload_calls) == 2
-        # First upload: frames
-        assert upload_calls[0] == call(yt_id, step_dirs=["04_frames"])
-        # Second upload: everything else
-        assert upload_calls[1] == call(
+        assert len(upload_calls) == 3
+        assert upload_calls[0] == call(yt_id, step_dirs=["01_transcript"])
+        assert upload_calls[1] == call(yt_id, step_dirs=["04_frames"])
+        assert upload_calls[2] == call(
             yt_id,
             step_dirs=["01_transcript", "02_filter_sponsors", "03_essay", "05_place_images"],
         )

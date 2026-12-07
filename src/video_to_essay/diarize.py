@@ -21,6 +21,13 @@ logger = logging.getLogger(__name__)
 DEEPGRAM_API_URL = "https://api.deepgram.com/v1/listen"
 
 
+class DeepgramAPIError(RuntimeError):
+    """Non-200 from Deepgram. `status_code` lets workers spot billing/key errors."""
+
+    def __init__(self, status_code: int, body: str) -> None:
+        super().__init__(f"Deepgram API error {status_code}: {body}")
+        self.status_code = status_code
+
 
 def extract_audio(video_path: Path, output_dir: Path) -> Path:
     """Extract audio from video file using ffmpeg.
@@ -85,9 +92,7 @@ def run_diarization(
     )
 
     if response.status_code != 200:
-        raise RuntimeError(
-            f"Deepgram API error {response.status_code}: {response.text[:500]}"
-        )
+        raise DeepgramAPIError(response.status_code, response.text[:500])
 
     result = response.json()
 
